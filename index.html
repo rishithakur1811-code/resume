@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Small, dependency-free web server and enquiry API for Vipul's HiTech GYM."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import mimetypes
+import os
+import re
+import smtplib
+import sqlite3
+import ssl
+import threading
+import time
+import uuid
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+from zoneinfo import ZoneInfo
+
+
+ROOT = Path(__file__).resolve().parent
+DB_PATH = Path(os.environ.get("GYM_DB_PATH", ROOT / "data" / "enquiries.sqlite3"))
+HOST = os.environ.get("HOST", "127.0.0.1")
+PORT = int(os.environ.get("PORT", "8000"))
+MAX_BODY_BYTES = 8 * 1024
+RATE_WINDOW_SECONDS = 15 * 60
+RATE_LIMIT = 6
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
+
+ALLOWED_VALUES = {
+    "goal": {
+        "Weight & fat loss",
+        "Body transformation",
+        "Strength & muscle gain",
+        "Personal training",
+        "Sports ability & conditioning",
+        "Yoga & mobility",
+        "Senior home fitness",
+        "General fitness",
+    },
+    "time": {"Morning (5:00–11:30 AM)", "Evening (3:30–9:30 PM)", "Flexible"},
+    "interest": {
+        "Membership plans",
+        "A workout visit",
+        "Personal training",
+        "Home fitness session",
+    },
+    "preferredTime": {
+        "Morning (5:00–11:30 AM)",
+        "Evening (3:30–9:30 PM)",
+        "Flexible",
+    },
+    "plan": {
+        "General Gym Membership",
+        "Weight & fat loss",
+        "Body transformation",
+        "Personal training",
+        "Strength & muscle gain",
+        "Sports ability & conditioning",
+        "Yoga & mobility",
+        "Senior home fitness",
+    },
+}
+FORM_FIELDS = {
+    "general": {"name", "phone", "goal", "time", "interest"},
+    "membership": {"name", "phone", "plan", "preferredTime"},
+    "trial": {"name", "phone", "preferredDate", "preferredTime", "goal"},
+}
+_rate_lock = threading.Lock()
+_attempts: dict[str, deque[float]] = defaultdict(deque)
+
+
+class InvalidEnquiry(ValueError):
+    pass
+
+
+def initialize_database(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(path) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS enquiries (
+                id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                form_type TEXT NOT NULL,
+                name TEXT NOT NULL,
+                phone TEXT NOT NULL,
+                details_json TEXT NOT NULL
+            )"""
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS enquiries_created_at ON enquiries(created_at)"
+        )
+    path.chmod(0o600)
+
+
+def validate_enquiry(payload: object) -> tuple[str, dict[str, str]]:
+    if not isinstance(payload, dict) or set(payload) != {"formType", "data"}:
+        raise InvalidEnquiry("Invalid enquiry format.")
+    form_type = payload.get("formType")
+    data = payload.get("data")
+    if not isinstance(form_type, str) or form_type not in FORM_FIELDS or not isinstance(data, dict):
+        raise InvalidEnquiry("Invalid enquiry format.")
+    if set(data) - FORM_FIELDS[form_type]:
+        raise InvalidEnquiry("Unexpected enquiry fields.")
+
+    clean: dict[str, str] = {}
+    for key, value in data.items():
+        if not isinstance(value, str):
+            raise InvalidEnquiry("Invalid enquiry details.")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise InvalidEnquiry("Invalid enquiry details.") from error
+        clean[key] = value.strip()
+
+    name = clean.get("name", "")
+    if not 2 <= len(name) <= 80 or any(ord(char) < 32 or ord(char) == 127 for char in name):
+        raise InvalidEnquiry("Enter a name between 2 and 80 characters.")
+
+    phone = clean.get("phone", "")
+    digits = re.sub(r"\D", "", phone)
+    if (
+        len(phone) > 32
+        or not re.fullmatch(r"[0-9+().\-\s]+", phone)
+        or not 10 <= len(digits) <= 15
+    ):
+        raise InvalidEnquiry("Enter a valid phone number.")
+
+    for key, values in ALLOWED_VALUES.items():
+        if key in FORM_FIELDS[form_type] and clean.get(key) not in values:
+            raise InvalidEnquiry("Choose a valid option for each field.")
+
+    if form_type == "trial":
+        try:
+            trial_date = datetime.strptime(clean["preferredDate"], "%Y-%m-%d").date()
+        except (KeyError, ValueError) as error:
+            raise InvalidEnquiry("Choose a valid trial date.") from error
+        today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        if trial_date < today:
+            raise InvalidEnquiry("The trial date cannot be in the past.")
+
+    return form_type, clean
+
+
+def _smtp_settings() -> dict[str, str | int] | None:
+    host = os.environ.get("SMTP_HOST", "").strip()
+    recipient = os.environ.get("ENQUIRY_TO", "").strip()
+    sender = os.environ.get("SMTP_FROM", "").strip()
+    username = os.environ.get("SMTP_USERNAME", "").strip()
+    password = os.environ.get("SMTP_PASSWORD", "")
+    configured = any((host, recipient, sender, username, password))
+    if not configured:
+        return None
+    if not host or not recipient or not sender:
+        raise RuntimeError("SMTP_HOST, SMTP_FROM, and ENQUIRY_TO are required together.")
+    try:
+        port = int(os.environ.get("SMTP_PORT", "587"))
+    except ValueError as error:
+        raise RuntimeError("SMTP_PORT must be a number.") from error
+    if not 1 <= port <= 65535:
+        raise RuntimeError("SMTP_PORT must be between 1 and 65535.")
+    security = os.environ.get("SMTP_SECURITY", "starttls").lower()
+    if security not in {"starttls", "ssl"}:
+        raise RuntimeError("SMTP_SECURITY must be 'starttls' or 'ssl'.")
+    return {
+        "host": host,
+        "port": port,
+        "recipient": recipient,
+        "sender": sender,
+        "username": username,
+        "password": password,
+        "security": security,
+    }
+
+
+def send_notification(form_type: str, data: dict[str, str], enquiry_id: str) -> None:
+    settings = _smtp_settings()
+    if settings is None:
+        return
+    message = EmailMessage()
+    message["Subject"] = f"New {form_type} enquiry — Vipul's HiTech GYM"
+    message["From"] = str(settings["sender"])
+    message["To"] = str(settings["recipient"])
+    details = "\n".join(f"{key}: {value}" for key, value in data.items())
+    message.set_content(f"Enquiry reference: {enquiry_id}\nType: {form_type}\n\n{details}\n")
+
+    if settings["security"] == "ssl":
+        client = smtplib.SMTP_SSL(
+            str(settings["host"]),
+            int(settings["port"]),
+            timeout=10,
+            context=ssl.create_default_context(),
+        )
+    else:
+        client = smtplib.SMTP(str(settings["host"]), int(settings["port"]), timeout=10)
+    with client:
+        if settings["security"] == "starttls":
+            client.starttls(context=ssl.create_default_context())
+        if settings["username"]:
+            client.login(str(settings["username"]), str(settings["password"]))
+        client.send_message(message)
+
+
+def is_rate_limited(client_ip: str) -> bool:
+    now = time.monotonic()
+    with _rate_lock:
+        history = _attempts[client_ip]
+        while history and now - history[0] >= RATE_WINDOW_SECONDS:
+            history.popleft()
+        if len(history) >= RATE_LIMIT:
+            return True
+        history.append(now)
+        return False
+
+
+class EnquiryHandler(BaseHTTPRequestHandler):
+    db_path = DB_PATH
+
+    def _headers(
+        self, content_type: str, length: int, cache_control: str = "no-store"
+    ) -> None:
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+
+    def _json(
+        self,
+        status: int,
+        body: dict[str, object],
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self._headers("application/json; charset=utf-8", len(encoded))
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def do_GET(self) -> None:
+        path = urlsplit(self.path)
+        if path.path == "/api/health":
+            self._json(200, {"ok": True})
+            return
+        if path.path == "/api/enquiries":
+            self._get_enquiries(path.query)
+            return
+        self._serve_static(path.path)
+
+    def do_HEAD(self) -> None:
+        path = urlsplit(self.path)
+        if path.path.startswith("/api/"):
+            self._json(404, {"ok": False, "message": "Not found."})
+            return
+        self._serve_static(path.path, head_only=True)
+
+    def do_POST(self) -> None:
+        if urlsplit(self.path).path != "/api/enquiries":
+            self._json(404, {"ok": False, "message": "Not found."})
+            return
+        if is_rate_limited(self.client_address[0]):
+            self._json(
+                429,
+                {"ok": False, "message": "Too many submissions. Please try again later."},
+                {"Retry-After": str(RATE_WINDOW_SECONDS)},
+            )
+            return
+        if self.headers.get_content_type() != "application/json":
+            self._json(415, {"ok": False, "message": "Send the enquiry as JSON."})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._json(400, {"ok": False, "message": "Invalid request."})
+            return
+        if length <= 0 or length > MAX_BODY_BYTES:
+            self._json(413, {"ok": False, "message": "Invalid request size."})
+            return
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            form_type, data = validate_enquiry(payload)
+        except (UnicodeDecodeError, json.JSONDecodeError, InvalidEnquiry) as error:
+            message = str(error) if isinstance(error, InvalidEnquiry) else "Invalid request."
+            self._json(400, {"ok": False, "message": message})
+            return
+
+        enquiry_id = uuid.uuid4().hex
+        created_at = datetime.now(timezone.utc).isoformat()
+        try:
+            with sqlite3.connect(self.db_path, timeout=5) as connection:
+                connection.execute(
+                    """INSERT INTO enquiries
+                       (id, created_at, form_type, name, phone, details_json)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (
+                        enquiry_id,
+                        created_at,
+                        form_type,
+                        data["name"],
+                        data["phone"],
+                        json.dumps(data, ensure_ascii=False),
+                    ),
+                )
+        except sqlite3.Error:
+            self.log_error("Could not save an enquiry to SQLite.")
+            self._json(503, {"ok": False, "message": "Enquiry storage is temporarily unavailable."})
+            return
+
+        try:
+            send_notification(form_type, data, enquiry_id)
+        except (OSError, smtplib.SMTPException, RuntimeError, ValueError) as error:
+            self.log_error("Enquiry saved, but email notification failed: %s", error)
+        self._json(201, {"ok": True, "id": enquiry_id})
+
+    def _get_enquiries(self, query: str) -> None:
+        if not ADMIN_TOKEN:
+            self._json(503, {"ok": False, "message": "Enquiry export is not enabled."})
+            return
+        authorization = self.headers.get("Authorization", "")
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(token, ADMIN_TOKEN):
+            self._json(
+                401,
+                {"ok": False, "message": "Unauthorized."},
+                {"WWW-Authenticate": "Bearer"},
+            )
+            return
+        try:
+            limit_value = parse_qs(query).get("limit", ["100"])[0]
+            limit = max(1, min(int(limit_value), 1000))
+        except (TypeError, ValueError):
+            self._json(400, {"ok": False, "message": "Invalid limit."})
+            return
+        try:
+            with sqlite3.connect(self.db_path, timeout=5) as connection:
+                connection.row_factory = sqlite3.Row
+                rows = connection.execute(
+                    """SELECT id, created_at, form_type, name, phone, details_json
+                       FROM enquiries ORDER BY created_at DESC LIMIT ?""",
+                    (limit,),
+                ).fetchall()
+        except sqlite3.Error:
+            self._json(503, {"ok": False, "message": "Enquiry storage is temporarily unavailable."})
+            return
+        enquiries = [
+            {
+                "id": row["id"],
+                "createdAt": row["created_at"],
+                "formType": row["form_type"],
+                "name": row["name"],
+                "phone": row["phone"],
+                "data": json.loads(row["details_json"]),
+            }
+            for row in rows
+        ]
+        self._json(200, {"ok": True, "enquiries": enquiries})
+
+    def _serve_static(self, requested_path: str, head_only: bool = False) -> None:
+        relative = unquote(requested_path).lstrip("/")
+        if relative not in {"", "index.html"}:
+            self._json(404, {"ok": False, "message": "Not found."})
+            return
+        file_path = ROOT / "index.html"
+        content = file_path.read_bytes()
+        content_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+        if content_type.startswith("text/") or content_type in {
+            "application/javascript",
+            "application/json",
+        }:
+            content_type += "; charset=utf-8"
+        self.send_response(200)
+        self._headers(content_type, len(content), "no-cache")
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(content)
+
+    def log_error(self, message: str, *args: object) -> None:
+        print(message % args if args else message, flush=True)
+
+
+def create_server(
+    host: str = HOST, port: int = PORT, db_path: Path = DB_PATH
+) -> ThreadingHTTPServer:
+    if ADMIN_TOKEN and len(ADMIN_TOKEN) < 32:
+        raise RuntimeError("ADMIN_TOKEN must be at least 32 characters.")
+    _smtp_settings()
+    initialize_database(db_path)
+    handler = type("ConfiguredEnquiryHandler", (EnquiryHandler,), {"db_path": db_path})
+    return ThreadingHTTPServer((host, port), handler)
+
+
+def main() -> None:
+    server = create_server()
+    print(f"Vipul's HiTech GYM is available at http://{HOST}:{PORT}", flush=True)
+    if not _smtp_settings():
+        print("SMTP is not configured; enquiries will be saved in the SQLite database only.", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
